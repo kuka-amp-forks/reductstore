@@ -31,6 +31,7 @@ use reduct_base::msg::status::ResourceStatus;
 use reduct_base::{conflict, internal_server_error, not_found, unprocessable_entity};
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 pub(crate) use system::{
@@ -65,6 +66,8 @@ pub(crate) struct Entry {
     queries: QueryHandleMapRef,
     status: AsyncRwLock<ResourceStatus>,
     info_cache: AsyncRwLock<Option<Arc<BlockIndexSummary>>>,
+    /// The block index's size, readable without the block manager lock.
+    size: Arc<AtomicU64>,
     path: PathBuf,
     cfg: Arc<Cfg>,
     io_limiter: InFlightIoLimiter,
@@ -299,6 +302,30 @@ impl Entry {
     pub async fn size(&self) -> Result<u64, ReductError> {
         let bm = self.block_manager.read().await?;
         Ok(bm.index().size())
+    }
+
+    /// The entry's size without waiting for the block manager lock. A write or removal in
+    /// progress may not be counted yet.
+    pub fn size_unlocked(&self) -> u64 {
+        self.size.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(in crate::storage) fn block_manager(&self) -> Arc<AsyncRwLock<BlockManager>> {
+        Arc::clone(&self.block_manager)
+    }
+
+    #[cfg(test)]
+    pub(in crate::storage) async fn summed_block_sizes(&self) -> u64 {
+        self.block_manager
+            .read()
+            .await
+            .unwrap()
+            .index()
+            .info()
+            .values()
+            .map(|block| block.size + block.metadata_size)
+            .sum()
     }
 
     pub(super) async fn oldest_block(&self) -> Result<Option<(u64, u64)>, ReductError> {

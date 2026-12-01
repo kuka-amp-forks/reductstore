@@ -8,7 +8,10 @@ use reduct_base::error::ReductError;
 use reduct_base::internal_server_error;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{Read, SeekFrom, Write};
+use std::ops::{Deref, DerefMut};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 use crate::core::file_cache::FILE_CACHE;
 use crate::storage::block_manager::block::Block;
@@ -28,6 +31,48 @@ pub(in crate::storage) struct BlockIndex {
     index_info: HashMap<BlockId, BlockEntry>,
     index: BTreeSet<BlockId>,
     last_record_index: LastRecordIndex,
+    /// Sum of `size + metadata_size` over `index_info`, kept up to date on every change so
+    /// readers do not have to walk the blocks or hold the block manager lock.
+    size: Arc<AtomicU64>,
+}
+
+/// A mutable block entry that updates the index's size when it is dropped.
+pub(in crate::storage) struct BlockEntryMut<'a> {
+    block: &'a mut BlockEntry,
+    index_size: &'a AtomicU64,
+    bytes_before: u64,
+}
+
+impl Deref for BlockEntryMut<'_> {
+    type Target = BlockEntry;
+
+    fn deref(&self) -> &Self::Target {
+        self.block
+    }
+}
+
+impl DerefMut for BlockEntryMut<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.block
+    }
+}
+
+impl Drop for BlockEntryMut<'_> {
+    fn drop(&mut self) {
+        let bytes_after = block_bytes(self.block);
+        if bytes_after != self.bytes_before {
+            let size = self.index_size.load(Ordering::Acquire);
+            debug_assert!(size >= self.bytes_before, "index size below a block's size");
+            self.index_size.store(
+                size.saturating_sub(self.bytes_before) + bytes_after,
+                Ordering::Release,
+            );
+        }
+    }
+}
+
+fn block_bytes(block: &BlockEntry) -> u64 {
+    block.size + block.metadata_size
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -94,6 +139,7 @@ impl BlockIndex {
             index_info: HashMap::new(),
             index: BTreeSet::new(),
             last_record_index: BTreeMap::new(),
+            size: Arc::new(AtomicU64::new(0)),
         };
 
         index
@@ -134,8 +180,15 @@ impl BlockIndex {
         self.index_info.get(&block_id)
     }
 
-    pub fn get_block_mut(&mut self, block_id: u64) -> Option<&mut BlockEntry> {
-        self.index_info.get_mut(&block_id)
+    pub fn get_block_mut(&mut self, block_id: u64) -> Option<BlockEntryMut<'_>> {
+        let index_size = self.size.as_ref();
+        self.index_info
+            .get_mut(&block_id)
+            .map(|block| BlockEntryMut {
+                bytes_before: block_bytes(block),
+                block,
+                index_size,
+            })
     }
 
     pub fn remove_block(&mut self, block_id: u64) -> Option<BlockEntry> {
@@ -143,6 +196,9 @@ impl BlockIndex {
         self.index.remove(&block_id);
         self.last_record_index.remove(&block_id);
 
+        if let Some(block) = &block {
+            self.add_size(0, block_bytes(block));
+        }
         block
     }
 
@@ -224,6 +280,7 @@ impl BlockIndex {
             index_info: HashMap::new(),
             index: BTreeSet::new(),
             last_record_index: BTreeMap::new(),
+            size: Arc::new(AtomicU64::new(0)),
         };
 
         let mut crc = Digest::new();
@@ -323,9 +380,19 @@ impl BlockIndex {
     }
 
     pub fn size(&self) -> u64 {
-        self.index_info
-            .iter()
-            .fold(0, |acc, (_, block)| acc + block.size + block.metadata_size)
+        self.size.load(Ordering::Acquire)
+    }
+
+    /// The index's size, shared so an owner can read it without a lock on the index.
+    pub fn shared_size(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.size)
+    }
+
+    /// Makes this index update `size` instead of its own, for an index that replaces
+    /// another one whose shared size is already handed out.
+    pub fn adopt_shared_size(&mut self, size: Arc<AtomicU64>) {
+        size.store(self.size(), Ordering::Release);
+        self.size = size;
     }
 
     pub fn record_count(&self) -> u64 {
@@ -335,15 +402,11 @@ impl BlockIndex {
     }
 
     pub fn aggregate_stats(&self) -> BlockIndexSummary {
-        let (size, record_count) =
-            self.index_info
-                .values()
-                .fold((0, 0), |(size, record_count), block| {
-                    (
-                        size + block.size + block.metadata_size,
-                        record_count + block.record_count,
-                    )
-                });
+        let size = self.size();
+        let record_count = self
+            .index_info
+            .values()
+            .fold(0, |record_count, block| record_count + block.record_count);
         let oldest_record = self
             .index
             .iter()
@@ -401,9 +464,21 @@ impl BlockIndex {
     fn insert(&mut self, block: BlockEntry) {
         let block_id = block.block_id;
         let latest = ts_to_us(block.latest_record_time.as_ref().unwrap());
-        self.index_info.insert(block_id, block);
+        let added = block_bytes(&block);
+        let removed = self
+            .index_info
+            .insert(block_id, block)
+            .map_or(0, |old| block_bytes(&old));
+        self.add_size(added, removed);
         self.index.insert(block_id);
         self.last_record_index.insert(block_id, latest);
+    }
+
+    fn add_size(&self, added: u64, removed: u64) {
+        let size = self.size.load(Ordering::Acquire);
+        debug_assert!(size >= removed, "index size below a removed block's size");
+        self.size
+            .store(size.saturating_sub(removed) + added, Ordering::Release);
     }
 }
 
@@ -655,6 +730,94 @@ mod tests {
             let summary = index.aggregate_stats();
             assert_eq!(summary.oldest_record, 10);
             assert_eq!(summary.latest_record, 25);
+        }
+    }
+
+    mod size {
+        use super::*;
+
+        fn block(block_id: u64, size: u64, metadata_size: u64) -> BlockEntry {
+            BlockEntry {
+                block_id,
+                size,
+                metadata_size,
+                latest_record_time: Some(us_to_ts(&block_id)),
+                ..Default::default()
+            }
+        }
+
+        fn summed(index: &BlockIndex) -> u64 {
+            index
+                .info()
+                .values()
+                .map(|block| block.size + block.metadata_size)
+                .sum()
+        }
+
+        #[test]
+        fn follows_insert_update_and_remove() {
+            let mut index = BlockIndex::new(PathBuf::from("index"));
+            index.insert_or_update(block(1, 10, 1));
+            index.insert_or_update(block(2, 20, 2));
+            assert_eq!(index.size(), 33);
+
+            index.insert_or_update(block(1, 100, 5));
+            assert_eq!(index.size(), 127);
+            assert_eq!(index.size(), summed(&index));
+
+            index.remove_block(2);
+            assert_eq!(index.size(), 105);
+            index.remove_block(2);
+            assert_eq!(index.size(), 105);
+            index.remove_block(1);
+            assert_eq!(index.size(), 0);
+        }
+
+        #[test]
+        fn follows_changes_through_get_block_mut() {
+            let mut index = BlockIndex::new(PathBuf::from("index"));
+            index.insert_or_update(block(1, 10, 1));
+            index.insert_or_update(block(2, 20, 2));
+
+            {
+                let mut entry = index.get_block_mut(1).unwrap();
+                entry.size = 4;
+                entry.metadata_size = 3;
+            }
+            assert_eq!(index.size(), 29);
+
+            index.get_block_mut(2).unwrap().record_count = 7;
+            assert_eq!(index.size(), 29);
+            assert_eq!(index.size(), summed(&index));
+        }
+
+        #[tokio::test]
+        async fn is_restored_on_load() {
+            let path = tempdir().unwrap().keep().join(BLOCK_INDEX_FILE);
+            let mut index = BlockIndex::new(path.clone());
+            index.insert_or_update(block(1, 10, 1));
+            index.insert_or_update(block(2, 20, 2));
+            index.save().await.unwrap();
+
+            let loaded = BlockIndex::try_load(path).await.unwrap();
+            assert_eq!(loaded.size(), 33);
+            assert_eq!(loaded.aggregate_stats().size, 33);
+        }
+
+        #[test]
+        fn shared_size_follows_an_adopting_index() {
+            let mut index = BlockIndex::new(PathBuf::from("index"));
+            index.insert_or_update(block(1, 10, 1));
+            let shared = index.shared_size();
+
+            let mut replacement = BlockIndex::new(PathBuf::from("index"));
+            replacement.insert_or_update(block(1, 10, 1));
+            replacement.insert_or_update(block(2, 20, 2));
+            replacement.adopt_shared_size(index.shared_size());
+            assert_eq!(shared.load(Ordering::Acquire), 33);
+
+            replacement.remove_block(1);
+            assert_eq!(shared.load(Ordering::Acquire), 22);
         }
     }
 }
