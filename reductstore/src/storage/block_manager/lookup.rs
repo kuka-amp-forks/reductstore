@@ -405,9 +405,10 @@ mod tests {
         .version
         .unwrap();
 
-        let index_block = block_manager.index_mut().get_block_mut(block_id).unwrap();
+        let mut index_block = block_manager.index_mut().get_block_mut(block_id).unwrap();
         index_block.version = Some(desc_version - 1);
         index_block.crc64 = Some(0);
+        drop(index_block);
         block_manager.index_mut().save().await.unwrap();
 
         let loaded = block_manager.load_block(block_id).await;

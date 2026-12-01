@@ -246,6 +246,14 @@ mod tests {
             .unwrap();
         assert_eq!(entry.record_count, 1);
 
+        let replica_entry = read_only_bucket
+            .get_entry("test-1")
+            .await
+            .unwrap()
+            .upgrade()
+            .unwrap();
+        let size_before = replica_entry.size_unlocked();
+
         read_only_bucket.reload_entries().await.unwrap();
 
         let info = read_only_bucket.clone().info().await.unwrap();
@@ -255,6 +263,11 @@ mod tests {
             .find(|entry| entry.name == "test-1")
             .unwrap();
         assert_eq!(entry.record_count, 2);
+        assert!(replica_entry.size_unlocked() > size_before);
+        assert_eq!(
+            replica_entry.size_unlocked(),
+            replica_entry.summed_block_sizes().await
+        );
     }
 
     #[rstest]

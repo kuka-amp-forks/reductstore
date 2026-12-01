@@ -95,6 +95,7 @@ impl EntryBuilder {
             block_index.save().await?;
         }
         let info_cache = Arc::new(block_index.aggregate_stats());
+        let size = block_index.shared_size();
 
         Ok(Entry {
             name: name.clone(),
@@ -115,6 +116,7 @@ impl EntryBuilder {
             queries: Arc::new(AsyncRwLock::new(HashMap::new())),
             status: AsyncRwLock::new(ResourceStatus::Ready),
             info_cache: AsyncRwLock::new(Some(info_cache)),
+            size,
             path,
             cfg,
             io_limiter,

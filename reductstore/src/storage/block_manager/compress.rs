@@ -86,7 +86,7 @@ impl BlockManager {
             CompressionAlgorithm::None => return Ok(()),
             CompressionAlgorithm::Zstd => {
                 let (data_size, desc_size) = self.compress_block_zstd(block_id).await?;
-                let block = self.block_index.get_block_mut(block_id).ok_or_else(|| {
+                let mut block = self.block_index.get_block_mut(block_id).ok_or_else(|| {
                     not_found!(
                         "Block {} not found in entry {}/{}",
                         block_id,
@@ -99,7 +99,7 @@ impl BlockManager {
             }
         }
 
-        let block = self.block_index.get_block_mut(block_id).ok_or_else(|| {
+        let mut block = self.block_index.get_block_mut(block_id).ok_or_else(|| {
             not_found!(
                 "Block {} not found in entry {}/{}",
                 block_id,
@@ -108,6 +108,7 @@ impl BlockManager {
             )
         })?;
         block.compression = Some(i32::from(algorithm));
+        drop(block);
         self.block_index.save().await?;
         self.block_index.sync_all().await?;
 
@@ -177,7 +178,7 @@ impl BlockManager {
             internal_server_error!("Failed to decode descriptor file {:?}: {}", desc_path, err)
         })?;
 
-        let block = self.block_index.get_block_mut(block_id).ok_or_else(|| {
+        let mut block = self.block_index.get_block_mut(block_id).ok_or_else(|| {
             not_found!(
                 "Block {} not found in entry {}/{}",
                 block_id,
@@ -191,6 +192,7 @@ impl BlockManager {
         block.crc64 = Some(crc.sum64());
         block.version = desc_proto.version;
         block.corrupted = desc_proto.corrupted;
+        drop(block);
         self.block_index.save().await?;
 
         self.decompress_cache.invalidate(&self.path, block_id).await;
@@ -630,6 +632,10 @@ mod tests {
         assert_eq!(block.compression, None);
         assert_eq!(block.size, original_data.len() as u64);
         assert_eq!(block.metadata_size, original_descriptor.len() as u64);
+        assert_eq!(
+            block_manager.index().size(),
+            (original_data.len() + original_descriptor.len()) as u64
+        );
     }
 
     #[rstest]

@@ -10,6 +10,14 @@ use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
 use std::sync::Arc;
 
+/// A write over a FIFO quota evicts down to this much below the quota, so the writes after it
+/// fit under the quota without taking the cleanup lock again: 1% of the quota, at most 256 MiB.
+const FIFO_EVICTION_MARGIN_MAX: u64 = 256 * 1024 * 1024;
+
+fn fifo_eviction_target(quota_size: u64) -> u64 {
+    quota_size - (quota_size / 100).min(FIFO_EVICTION_MARGIN_MAX)
+}
+
 impl Bucket {
     /// Ensure the filesystem that holds the data folder has enough free space to
     /// store an incoming record of `content_size` bytes.
@@ -57,6 +65,13 @@ impl Bucket {
         match quota_type {
             QuotaType::NONE => Ok(()),
             QuotaType::FIFO => {
+                // Below the quota there is nothing to remove, so skip the cleanup lock and
+                // the exact walk. The unlocked sizes can miss writes in progress; the next
+                // write over the quota evicts for them.
+                if self.size_unlocked().await?.saturating_add(content_size) <= quota_size {
+                    return Ok(());
+                }
+
                 // Remote block deletion can take substantial time. Serialize cleanup so
                 // concurrent writes do not queue stale removals for the same block.
                 let _cleanup = self.quota_cleanup.lock().await;
@@ -75,6 +90,14 @@ impl Bucket {
                 }
             }
         }
+    }
+
+    async fn size_unlocked(&self) -> Result<u64, ReductError> {
+        let entries = self.entries.read().await?;
+        Ok(entries
+            .values()
+            .map(|entry| entry.size_unlocked())
+            .fold(0u64, u64::saturating_add))
     }
 
     async fn remove_oldest_block(
@@ -101,8 +124,17 @@ impl Bucket {
             }
         }
 
-        while size > quota_size {
+        // A writer that waited for the cleanup lock may find that another one already evicted.
+        if size <= quota_size {
+            return Ok(());
+        }
+
+        let target = fifo_eviction_target(quota_size);
+        while size > target {
             let Some(Reverse((_, name))) = candidates.pop() else {
+                if size <= quota_size {
+                    return Ok(());
+                }
                 return Err(internal_server_error!(
                     "Failed to keep quota of '{}'",
                     self.name()
@@ -142,6 +174,7 @@ impl Bucket {
 
 #[cfg(test)]
 mod tests {
+    use super::fifo_eviction_target;
     use crate::cfg::Cfg;
     use crate::core::file_cache::FILE_CACHE;
     use crate::storage::bucket::tests::{bucket, path, read, write, write_meta};
@@ -210,6 +243,139 @@ mod tests {
 
     #[rstest]
     #[tokio::test(flavor = "multi_thread")]
+    async fn test_fifo_quota_below_limit_does_not_wait_for_other_entries(path: PathBuf) {
+        let bucket = bucket(
+            BucketSettings {
+                max_block_size: Some(1000),
+                quota_type: Some(QuotaType::FIFO),
+                quota_size: Some(10_000),
+                max_block_records: Some(100),
+            },
+            path,
+        )
+        .await;
+
+        let blob: &[u8] = &[0u8; 40];
+        write(&bucket, "busy", 0, blob).await.unwrap();
+        let busy = bucket.get_entry("busy").await.unwrap().upgrade().unwrap();
+        let block_manager = busy.block_manager();
+        let _held = block_manager.write().await.unwrap();
+
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            write(&bucket, "other", 1, blob),
+        )
+        .await
+        .expect("a write below the quota must not wait for another entry's lock")
+        .unwrap();
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_fifo_quota_evicts_down_to_margin(path: PathBuf) {
+        let quota = 100_000;
+        let bucket = bucket(
+            BucketSettings {
+                max_block_size: Some(400),
+                quota_type: Some(QuotaType::FIFO),
+                quota_size: Some(quota),
+                max_block_records: Some(100),
+            },
+            path,
+        )
+        .await;
+
+        let blob: &[u8] = &[0u8; 40];
+        let mut time = 0;
+        while bucket.size_unlocked().await.unwrap() + 40 <= quota {
+            write(&bucket, "test", time, blob).await.unwrap();
+            time += 1;
+        }
+
+        write(&bucket, "test", time, blob).await.unwrap();
+        time += 1;
+        let size_after_eviction = bucket.size_unlocked().await.unwrap();
+        assert!(size_after_eviction <= fifo_eviction_target(quota) + 200);
+        let oldest = bucket.clone().info().await.unwrap().info.oldest_record;
+
+        for _ in 0..10 {
+            write(&bucket, "test", time, blob).await.unwrap();
+            time += 1;
+        }
+        assert_eq!(
+            bucket.clone().info().await.unwrap().info.oldest_record,
+            oldest,
+            "writes within the margin must not evict"
+        );
+    }
+
+    #[rstest]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_fifo_quota_does_not_evict_again_under_quota(path: PathBuf) {
+        let quota = 100_000;
+        let bucket = bucket(
+            BucketSettings {
+                max_block_size: Some(400),
+                quota_type: Some(QuotaType::FIFO),
+                quota_size: Some(quota),
+                max_block_records: Some(100),
+            },
+            path,
+        )
+        .await;
+
+        let blob: &[u8] = &[0u8; 40];
+        let mut time = 0;
+        while bucket.size_unlocked().await.unwrap() <= fifo_eviction_target(quota) {
+            write(&bucket, "test", time, blob).await.unwrap();
+            time += 1;
+        }
+        assert!(bucket.size_unlocked().await.unwrap() <= quota);
+
+        bucket.remove_oldest_block(0, quota).await.unwrap();
+        assert!(crate::storage::bucket::tests::read(&bucket, "test", 0)
+            .await
+            .is_ok());
+    }
+
+    #[rstest]
+    #[case(0, 0)]
+    #[case(120, 119)]
+    #[case(10_000, 9_900)]
+    #[case(340_000_000_000, 340_000_000_000 - 256 * 1024 * 1024)]
+    fn test_fifo_eviction_target(#[case] quota: u64, #[case] target: u64) {
+        assert_eq!(fifo_eviction_target(quota), target);
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_fifo_quota_counts_unlocked_sizes(path: PathBuf) {
+        let bucket = bucket(
+            BucketSettings {
+                max_block_size: Some(20),
+                quota_type: Some(QuotaType::FIFO),
+                quota_size: Some(120),
+                max_block_records: Some(100),
+            },
+            path,
+        )
+        .await;
+
+        let blob: &[u8] = &[0u8; 40];
+        write(&bucket, "test-1", 0, blob).await.unwrap();
+        write(&bucket, "test-2", 1, blob).await.unwrap();
+
+        let mut summed = 0;
+        for name in ["test-1", "test-2"] {
+            let entry = bucket.get_entry(name).await.unwrap().upgrade().unwrap();
+            summed += entry.summed_block_sizes().await;
+        }
+        assert!(summed > 0);
+        assert_eq!(bucket.size_unlocked().await.unwrap(), summed);
+    }
+
+    #[rstest]
+    #[tokio::test(flavor = "multi_thread")]
     async fn test_fifo_quota_ignores_meta_entries_for_eviction(path: PathBuf) {
         let bucket = bucket(
             BucketSettings {
@@ -238,6 +404,38 @@ mod tests {
         assert!(crate::storage::bucket::tests::read(&bucket, "data-2", 2)
             .await
             .is_ok());
+    }
+
+    #[rstest]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_fifo_quota_accepts_running_out_of_blocks_under_quota(path: PathBuf) {
+        let bucket = bucket(
+            BucketSettings {
+                quota_type: Some(QuotaType::NONE),
+                max_block_records: Some(1),
+                ..BucketSettings::default()
+            },
+            path,
+        )
+        .await;
+
+        write_meta(&bucket, "data/$meta", 0, &[0u8; 100_000])
+            .await
+            .unwrap();
+        let meta_size = bucket.size_unlocked().await.unwrap();
+        write(&bucket, "data", 1, &[0u8; 40]).await.unwrap();
+        let quota = bucket.size_unlocked().await.unwrap() - 1;
+        assert!(meta_size <= quota && meta_size > fifo_eviction_target(quota));
+
+        bucket.remove_oldest_block(0, quota).await.unwrap();
+        assert!(crate::storage::bucket::tests::read(&bucket, "data", 1)
+            .await
+            .is_err());
+        assert!(
+            crate::storage::bucket::tests::read(&bucket, "data/$meta", 0)
+                .await
+                .is_ok()
+        );
     }
 
     #[rstest]
