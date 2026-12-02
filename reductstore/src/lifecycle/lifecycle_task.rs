@@ -656,6 +656,7 @@ pub(super) mod tests {
             interval: "100ms".to_string(),
             when: None,
             processing_interval: None,
+            lookback: None,
             mode,
         };
 
@@ -702,6 +703,7 @@ pub(super) mod tests {
             interval: "1h".to_string(),
             when: None,
             processing_interval: None,
+            lookback: None,
             mode: LifecycleMode::Enabled,
         }
     }

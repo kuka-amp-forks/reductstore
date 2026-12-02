@@ -125,6 +125,12 @@ impl<EnvGetter: GetEnv, ExtCfg: ExtCfgBounds> CfgParser<EnvGetter, ExtCfg> {
                 lifecycle.settings.processing_interval = Some(processing_interval);
             }
 
+            if let Some(lookback) =
+                env.get_optional::<String>(&format!("RS_LIFECYCLE_{}_LOOKBACK", id))
+            {
+                lifecycle.settings.lookback = Some(lookback);
+            }
+
             if let Some(entries) =
                 env.get_optional::<String>(&format!("RS_LIFECYCLE_{}_ENTRIES", id))
             {
@@ -295,6 +301,22 @@ mod tests {
             Some(serde_json::json!({"$eq": ["&label", "true"]}))
         );
         assert_eq!(settings.processing_interval, None);
+    }
+
+    #[rstest]
+    fn parse_lifecycles_parses_lookback() {
+        let getter = TestEnvGetter::new(&[
+            ("RS_LIFECYCLE_A_NAME", "purge-sensors-30d"),
+            ("RS_LIFECYCLE_A_TYPE", "delete"),
+            ("RS_LIFECYCLE_A_BUCKET", "telemetry"),
+            ("RS_LIFECYCLE_A_OLDER_THAN", "30d"),
+            ("RS_LIFECYCLE_A_LOOKBACK", "1d"),
+        ]);
+        let mut env = Env::new(getter);
+        let lifecycles = CfgParser::<TestEnvGetter>::parse_lifecycles(&mut env);
+
+        let lifecycle = lifecycles.get("purge-sensors-30d").unwrap();
+        assert_eq!(lifecycle.settings.lookback, Some("1d".to_string()));
     }
 
     #[rstest]
@@ -482,6 +504,7 @@ mod tests {
                 interval: "1h".to_string(),
                 when: None,
                 processing_interval: None,
+                lookback: None,
                 mode: LifecycleMode::Enabled,
             },
         )
@@ -529,6 +552,7 @@ mod tests {
                 interval: "1h".to_string(),
                 when: None,
                 processing_interval: None,
+                lookback: None,
                 mode: LifecycleMode::Enabled,
             },
         )

@@ -104,7 +104,8 @@ The shared window calculation works like this:
 5. Advance by a bounded data window: `processing_interval` if set, otherwise `24 * interval`.
 
 Effective range for one run:
-- `start = oldest matching record`, clamped so `start <= stop`
+- `start = oldest matching record`, or `max(oldest matching record, last_processed_ts - lookback)`
+  when `lookback` is set, clamped so `start <= stop`
 - `stop = min(last_processed_ts + data_window, effective_cutoff_stop)`
 
 Important behavior:
@@ -138,6 +139,18 @@ Previously processed historical data can become eligible again later:
 Because of that, the lifecycle worker must always query from the oldest matching record instead of
 from the last processed timestamp. The progress marker only limits how far forward the task needs
 to advance in the current run.
+
+## Lookback
+
+A delete policy with a `when` condition keeps the records it does not match, so its oldest
+matching record stays old and every run reads the whole kept history again. An optional
+`lookback` setting (e.g. `1d`) starts each run at `last_processed_ts - lookback` instead, never
+before the oldest matching record. Records written or relabeled more than `lookback` behind the
+saved progress are no longer processed by the policy. The saved progress is kept when a policy
+is updated, or removed and created again with the same name, so new `entries` or `when` settings
+apply only from `last_processed_ts - lookback` onward. Use a new name to apply them to older
+records. It applies only when system events are enabled. Set it through the API or
+`RS_LIFECYCLE_<ID>_LOOKBACK`.
 
 ## Task Loop Semantics
 

@@ -326,6 +326,18 @@ impl LifecycleRepository {
             }
         }
 
+        if let Some(lookback) = &settings.lookback {
+            let lookback_us = parse_duration_to_micros(lookback).map_err(|err| {
+                unprocessable_entity!("Invalid lifecycle lookback '{}': {}", lookback, err)
+            })?;
+            if lookback_us <= 0 {
+                return Err(unprocessable_entity!(
+                    "Lifecycle lookback '{}' must be positive",
+                    lookback
+                ));
+            }
+        }
+
         if settings.lifecycle_type == LifecycleType::Compress && settings.when.is_some() {
             return Err(unprocessable_entity!(
                 "Lifecycle type 'compress' does not support 'when' condition"
@@ -643,6 +655,22 @@ mod tests {
             ..settings_fixture()
         },
         unprocessable_entity!("Lifecycle processing_interval '0s' must be positive")
+    )]
+    #[case::bad_lookback(
+        LifecycleSettings {
+            lookback: Some("1day".to_string()),
+            ..settings_fixture()
+        },
+        unprocessable_entity!(
+            "Invalid lifecycle lookback '1day': [UnprocessableEntity] Invalid duration unit: day"
+        )
+    )]
+    #[case::zero_lookback(
+        LifecycleSettings {
+            lookback: Some("0s".to_string()),
+            ..settings_fixture()
+        },
+        unprocessable_entity!("Lifecycle lookback '0s' must be positive")
     )]
     #[tokio::test]
     async fn rejects_invalid_settings(

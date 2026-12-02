@@ -61,6 +61,10 @@ pub struct LifecycleSettings {
     /// If not set, the run window defaults to 24 times the interval.
     #[serde(default)]
     pub processing_interval: Option<String>,
+    /// How far before the saved progress a run starts, e.g. "1d". If not set, every run
+    /// starts at the oldest matching record, which re-reads records the policy keeps.
+    #[serde(default)]
+    pub lookback: Option<String>,
     /// Lifecycle mode.
     #[serde(default)]
     pub mode: LifecycleMode,
@@ -76,6 +80,7 @@ impl Default for LifecycleSettings {
             interval: default_lifecycle_interval(),
             when: Option::default(),
             processing_interval: Option::default(),
+            lookback: Option::default(),
             mode: LifecycleMode::default(),
         }
     }
@@ -208,6 +213,39 @@ mod tests {
         .unwrap();
 
         assert_eq!(settings.processing_interval, Some("12h".to_string()));
+
+        let serialized = serde_json::to_string(&settings).unwrap();
+        let deserialized: LifecycleSettings = serde_json::from_str(&serialized).unwrap();
+        assert_eq!(deserialized, settings);
+    }
+
+    #[test]
+    fn lifecycle_settings_lookback_defaults_to_none() {
+        let settings: LifecycleSettings = serde_json::from_str(
+            r#"{
+                "type": "delete",
+                "bucket": "bucket-1",
+                "older_than": "1d"
+            }"#,
+        )
+        .unwrap();
+
+        assert_eq!(settings.lookback, None);
+    }
+
+    #[test]
+    fn lifecycle_settings_lookback_roundtrip() {
+        let settings: LifecycleSettings = serde_json::from_str(
+            r#"{
+                "type": "delete",
+                "bucket": "bucket-1",
+                "older_than": "1d",
+                "lookback": "1d"
+            }"#,
+        )
+        .unwrap();
+
+        assert_eq!(settings.lookback, Some("1d".to_string()));
 
         let serialized = serde_json::to_string(&settings).unwrap();
         let deserialized: LifecycleSettings = serde_json::from_str(&serialized).unwrap();

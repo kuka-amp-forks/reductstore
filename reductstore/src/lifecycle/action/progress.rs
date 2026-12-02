@@ -62,10 +62,18 @@ pub(crate) async fn processing_window(
     .await
     .unwrap_or(first_record_start);
 
+    let start = match &settings.lookback {
+        Some(lookback) => {
+            let lookback_us = parse_duration_to_micros(lookback)?.max(0) as u64;
+            first_record_start.max(last_processed.saturating_sub(lookback_us))
+        }
+        None => first_record_start,
+    };
+
     if last_processed >= effective_cutoff_stop {
         let stop = effective_cutoff_stop;
         return Ok(ProcessingWindow {
-            start: Some(first_record_start.min(stop)),
+            start: Some(start.min(stop)),
             stop: Some(stop),
             last_processed_ts: Some(last_processed),
             reaches_cutoff: true,
@@ -76,7 +84,7 @@ pub(crate) async fn processing_window(
         .saturating_add(data_window)
         .min(effective_cutoff_stop);
     Ok(ProcessingWindow {
-        start: Some(first_record_start.min(window_stop)),
+        start: Some(start.min(window_stop)),
         stop: Some(window_stop),
         last_processed_ts: Some(window_stop),
         reaches_cutoff: window_stop >= effective_cutoff_stop,
@@ -444,6 +452,109 @@ pub(super) mod tests {
         assert_eq!(window.start, Some(50));
         assert_eq!(window.stop, Some(3_000_000));
         assert_eq!(window.last_processed_ts, Some(3_000_000));
+        assert!(!window.reaches_cutoff);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn processing_window_starts_lookback_before_progress() {
+        let storage = storage().await;
+        let bucket = storage
+            .get_bucket("bucket-1")
+            .await
+            .unwrap()
+            .upgrade()
+            .unwrap();
+        let mut settings = settings_fixture();
+        settings.interval = "1s".to_string();
+        settings.lookback = Some("2s".to_string());
+        write_lifecycle_stats(&storage, "instance-1", "policy-1", 10_000_000)
+            .await
+            .unwrap();
+        write(&bucket, "entry-1", 50, b"kept").await.unwrap();
+        write(&bucket, "entry-1", 9_000_000, b"late").await.unwrap();
+        write(&bucket, "entry-1", 50_000_000, b"newer")
+            .await
+            .unwrap();
+
+        let window = processing_window(
+            &settings,
+            &LifecycleContext::new(storage, true, "instance-1".to_string()),
+            "policy-1",
+            u64::MAX,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(window.start, Some(8_000_000));
+        assert_eq!(window.stop, Some(34_000_000));
+        assert!(!window.reaches_cutoff);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn processing_window_starts_lookback_before_progress_when_caught_up() {
+        let storage = storage().await;
+        let bucket = storage
+            .get_bucket("bucket-1")
+            .await
+            .unwrap()
+            .upgrade()
+            .unwrap();
+        let mut settings = settings_fixture();
+        settings.interval = "1s".to_string();
+        settings.lookback = Some("2s".to_string());
+        write(&bucket, "entry-1", 50, b"kept").await.unwrap();
+        write(&bucket, "entry-1", 9_000_000, b"old").await.unwrap();
+        write_lifecycle_stats(&storage, "instance-1", "policy-1", 10_000_000)
+            .await
+            .unwrap();
+
+        let window = processing_window(
+            &settings,
+            &LifecycleContext::new(storage, true, "instance-1".to_string()),
+            "policy-1",
+            u64::MAX,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(window.start, Some(8_000_000));
+        assert_eq!(window.stop, Some(9_000_001));
+        assert!(window.reaches_cutoff);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn processing_window_lookback_never_starts_before_oldest_record() {
+        let storage = storage().await;
+        let bucket = storage
+            .get_bucket("bucket-1")
+            .await
+            .unwrap()
+            .upgrade()
+            .unwrap();
+        let mut settings = settings_fixture();
+        settings.interval = "1s".to_string();
+        settings.lookback = Some("5s".to_string());
+        write_lifecycle_stats(&storage, "instance-1", "policy-1", 10_000_000)
+            .await
+            .unwrap();
+        write(&bucket, "entry-1", 9_000_000, b"oldest")
+            .await
+            .unwrap();
+        write(&bucket, "entry-1", 50_000_000, b"newer")
+            .await
+            .unwrap();
+
+        let window = processing_window(
+            &settings,
+            &LifecycleContext::new(storage, true, "instance-1".to_string()),
+            "policy-1",
+            u64::MAX,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(window.start, Some(9_000_000));
+        assert_eq!(window.stop, Some(34_000_000));
         assert!(!window.reaches_cutoff);
     }
 
