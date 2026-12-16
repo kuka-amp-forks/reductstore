@@ -231,7 +231,8 @@ impl ReplicationSender {
             return Ok(None);
         }
 
-        let mut batch = Vec::with_capacity(vec.len());
+        let mut batch: Vec<(BoxedReadRecord, Transaction)> = Vec::with_capacity(vec.len());
+        let mut batch_index: BTreeMap<u64, usize> = BTreeMap::new();
         let mut batch_sizes: BTreeMap<u64, u64> = BTreeMap::new();
         let mut counter = Vec::new();
         let mut total_size = 0;
@@ -242,6 +243,17 @@ impl ReplicationSender {
                 settings.src_bucket, entry_name, transaction
             );
 
+            // Each timestamp goes in the batch once, with the record's current labels. It is
+            // sent as an update if any of its transactions is one, and the remote bucket writes
+            // an updated record that the destination lacks.
+            if let Some(&index) = batch_index.get(transaction.timestamp()) {
+                processed_transactions += 1;
+                if matches!(transaction, Transaction::UpdateRecord(_)) {
+                    batch[index].1 = transaction;
+                }
+                continue;
+            }
+
             let record_to_sync =
                 Self::read_record(storage, settings, entry_name, &transaction).await;
             processed_transactions += 1;
@@ -251,6 +263,7 @@ impl ReplicationSender {
                     let record_size = record_to_sync.meta().content_length();
                     total_size += record_size;
                     batch_sizes.insert(*transaction.timestamp(), record_size);
+                    batch_index.insert(*transaction.timestamp(), batch.len());
                     batch.push((record_to_sync, transaction));
 
                     if total_size >= io_config.batch_max_size {
@@ -469,7 +482,7 @@ mod tests {
     use reduct_base::error::ReductError;
     use reduct_base::msg::bucket_api::BucketSettings;
     use reduct_base::msg::replication_api::ReplicationMode;
-    use reduct_base::{conflict, not_found, timeout, too_early, Labels};
+    use reduct_base::{conflict, not_found, timeout, too_early, unprocessable_entity, Labels};
     use rstest::*;
     use std::collections::HashMap;
     use std::fs::OpenOptions;
@@ -821,6 +834,97 @@ mod tests {
     }
 
     #[rstest]
+    #[case::write_then_update(
+        vec![Transaction::WriteRecord(10), Transaction::UpdateRecord(10)],
+        vec![Transaction::UpdateRecord(10)]
+    )]
+    #[case::update_twice(
+        vec![Transaction::UpdateRecord(10), Transaction::UpdateRecord(10)],
+        vec![Transaction::UpdateRecord(10)]
+    )]
+    #[case::update_after_other_write(
+        vec![
+            Transaction::WriteRecord(10),
+            Transaction::WriteRecord(20),
+            Transaction::UpdateRecord(10),
+        ],
+        vec![Transaction::UpdateRecord(10), Transaction::WriteRecord(20)]
+    )]
+    #[tokio::test]
+    async fn test_replication_one_record_per_timestamp(
+        mut remote_bucket: MockRmBucket,
+        settings: ReplicationSettings,
+        #[case] log: Vec<Transaction>,
+        #[case] expected: Vec<Transaction>,
+    ) {
+        // The destination lacks every record, so each update falls back to a write, and like a
+        // real destination it rejects a batch that holds one timestamp twice.
+        let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let stored = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (sent_by_mock, stored_by_mock) = (Arc::clone(&sent), Arc::clone(&stored));
+        remote_bucket
+            .expect_write_batch()
+            .times(1)
+            .returning(move |_, records| {
+                *sent_by_mock.lock().unwrap() = records
+                    .iter()
+                    .map(|(record, transaction)| (record.meta().timestamp(), transaction.clone()))
+                    .collect::<Vec<_>>();
+                let mut timestamps = records
+                    .iter()
+                    .map(|(record, _)| record.meta().timestamp())
+                    .collect::<Vec<_>>();
+                timestamps.sort();
+                if timestamps.windows(2).any(|pair| pair[0] == pair[1]) {
+                    return Err(unprocessable_entity!(
+                        "content-length header does not match the sum of the content-lengths in the headers"
+                    ));
+                }
+                stored_by_mock.lock().unwrap().extend(timestamps);
+                Ok(ErrorRecordMap::new())
+            });
+        remote_bucket.expect_is_active().return_const(true);
+        let mut sender = build_sender(remote_bucket, settings).await;
+
+        let mut written = Vec::new();
+        for transaction in &log {
+            if written.contains(transaction.timestamp()) {
+                push_transaction(&sender, "test", transaction).await;
+            } else {
+                imitate_write_record(&sender, transaction, 5).await;
+                written.push(*transaction.timestamp());
+            }
+        }
+
+        assert_eq!(
+            sender.run().await.unwrap(),
+            SyncState::SyncedOrRemoved(vec![(
+                Ok(()),
+                expected.len() as u64,
+                5 * written.len() as u64
+            )])
+        );
+        assert_eq!(
+            *sent.lock().unwrap(),
+            expected
+                .iter()
+                .map(|transaction| (*transaction.timestamp(), transaction.clone()))
+                .collect::<Vec<_>>(),
+            "the batch holds each record once"
+        );
+        written.sort();
+        assert_eq!(
+            *stored.lock().unwrap(),
+            written,
+            "every record reaches the destination"
+        );
+        assert!(
+            log_front(&sender, "test").await.is_empty(),
+            "every transaction is acked"
+        );
+    }
+
+    #[rstest]
     #[tokio::test]
     async fn test_replication_record_large_payload(
         mut remote_bucket: MockRmBucket,
@@ -1045,12 +1149,7 @@ mod tests {
         imitate_write_record_to(sender, "test", transaction, size).await;
     }
 
-    async fn imitate_write_record_to(
-        sender: &ReplicationSender,
-        entry: &str,
-        transaction: &Transaction,
-        size: u64,
-    ) {
+    async fn push_transaction(sender: &ReplicationSender, entry: &str, transaction: &Transaction) {
         let log = {
             let map = sender.log_map.write().await.unwrap();
             map.get(entry).unwrap().clone()
@@ -1062,6 +1161,15 @@ mod tests {
             .push_back(transaction.clone())
             .await
             .unwrap();
+    }
+
+    async fn imitate_write_record_to(
+        sender: &ReplicationSender,
+        entry: &str,
+        transaction: &Transaction,
+        size: u64,
+    ) {
+        push_transaction(sender, entry, transaction).await;
 
         let bucket = match sender
             .storage
