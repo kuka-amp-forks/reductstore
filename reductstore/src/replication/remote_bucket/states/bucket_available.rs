@@ -130,8 +130,11 @@ impl RemoteBucketState for BucketAvailableState {
         let mut retried_updates = BTreeSet::new();
         while let Some(record) = records_to_update.pop() {
             let timestamp = record.meta().timestamp();
-            if error_map.contains_key(&Transaction::UpdateRecord(timestamp)) {
-                retried_updates.insert(timestamp);
+            // A timestamp is written once, and its write result also stands for its updates.
+            if error_map.contains_key(&Transaction::UpdateRecord(timestamp))
+                && retried_updates.insert(timestamp)
+                && !original_writes.contains(&timestamp)
+            {
                 records_to_write.push(record);
             }
         }
@@ -394,7 +397,10 @@ mod tests {
         ));
 
         let state = state
-            .write_batch("test", vec![record_to_update, record_to_write()])
+            .write_batch(
+                "test",
+                vec![record_to_update, record_for(Transaction::WriteRecord(1))],
+            )
             .await;
         assert!(
             state.last_result().is_ok(),
@@ -448,6 +454,44 @@ mod tests {
     }
 
     #[rstest]
+    #[case::write_and_update(vec![record_to_write(), record_to_update()])]
+    #[case::two_updates(vec![record_to_update(), record_to_update()])]
+    #[tokio::test]
+    async fn failed_update_retry_writes_record_once(
+        #[case] records: Vec<(BoxedReadRecord, Transaction)>,
+        client: MockReductClientApi,
+        mut bucket: MockReductBucketApi,
+    ) {
+        bucket.expect_update_batch().returning(|_, _| {
+            Ok(ErrorRecordMap::from_iter([(
+                Transaction::UpdateRecord(0),
+                ReductError::new(ErrorCode::NotFound, "Not found"),
+            )]))
+        });
+        bucket.expect_write_batch().times(1).returning(|_, records| {
+            let timestamps: BTreeSet<_> = records.iter().map(|r| r.meta().timestamp()).collect();
+            if timestamps.len() != records.len() {
+                return Err(ReductError::new(
+                    ErrorCode::UnprocessableEntity,
+                    "content-length header does not match the sum of the content-lengths in the headers",
+                ));
+            }
+            Ok(ErrorRecordMap::new())
+        });
+        let state = Box::new(BucketAvailableState::new(
+            Box::new(client),
+            Box::new(bucket),
+        ));
+
+        let state = state.write_batch("test", records).await;
+        assert_eq!(
+            state.last_result().as_ref().unwrap(),
+            &ErrorRecordMap::new()
+        );
+        assert!(state.is_available());
+    }
+
+    #[rstest]
     #[tokio::test]
     async fn test_update_record_entry_not_found(
         client: MockReductClientApi,
@@ -487,31 +531,21 @@ mod tests {
 
     #[fixture]
     fn record_to_write() -> (BoxedReadRecord, Transaction) {
-        let (_, rx) = unbounded();
-        (
-            MockRecordReader::form_record_with_rx(
-                rx,
-                Record {
-                    timestamp: Some(us_to_ts(&0)),
-                    labels: Vec::new(),
-                    begin: 0,
-                    end: 0,
-                    content_type: "text/plain".to_string(),
-                    state: 0,
-                },
-            ),
-            Transaction::WriteRecord(0),
-        )
+        record_for(Transaction::WriteRecord(0))
     }
 
     #[fixture]
     fn record_to_update() -> (BoxedReadRecord, Transaction) {
+        record_for(Transaction::UpdateRecord(0))
+    }
+
+    fn record_for(transaction: Transaction) -> (BoxedReadRecord, Transaction) {
         let (_, rx) = unbounded();
         (
             MockRecordReader::form_record_with_rx(
                 rx,
                 Record {
-                    timestamp: Some(us_to_ts(&0)),
+                    timestamp: Some(us_to_ts(transaction.timestamp())),
                     labels: Vec::new(),
                     begin: 0,
                     end: 0,
@@ -519,7 +553,7 @@ mod tests {
                     state: 0,
                 },
             ),
-            Transaction::UpdateRecord(0),
+            transaction,
         )
     }
 }
